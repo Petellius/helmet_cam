@@ -269,6 +269,7 @@ struct Settings {
     int holdMs = 250;
     float fov = 45.0f;           // degrees (30-90)
     float offsetForward = 0.15f; // metres ahead of the entity, along the gaze
+    float offsetUp = 0.0f;       // metres added to the head height (1.58 standing, 1.14 crouched)
     int testPicture = 0;         // debug: 0 helmet view, 1 mirror of the main view, 2 solid color
     int anchor = 0;              // corner of the window the picture sits in: 0 top right, 1 top left, 2 bottom left, 3 bottom right
     int offsetX = 16;            // pixels in from that corner
@@ -319,8 +320,10 @@ void ReadIni(const std::wstring& file, Settings& s)
 {
     ReadFloat(file, L"fov", s.fov);
     ReadFloat(file, L"offset_forward", s.offsetForward);
+    ReadFloat(file, L"offset_up", s.offsetUp);
     s.fov = std::clamp(s.fov, 30.0f, 90.0f);
     s.offsetForward = std::clamp(s.offsetForward, -0.5f, 1.0f);
+    s.offsetUp = std::clamp(s.offsetUp, -0.5f, 0.5f);
     s.enabled = ReadInt(file, L"enabled", s.enabled) != 0;
     s.key = ReadInt(file, L"key", s.key);
     s.holdMs = std::clamp(ReadInt(file, L"hold_ms", s.holdMs), 100, 1000);
@@ -372,6 +375,7 @@ void SaveSettings(const DK2ML_Option*, void*)
     };
     writeFloat(L"fov", g_settings.fov);
     writeFloat(L"offset_forward", g_settings.offsetForward);
+    writeFloat(L"offset_up", g_settings.offsetUp);
 
     write(L"enabled", g_settings.enabled);
     write(L"key", g_settings.key);
@@ -466,6 +470,8 @@ void BuildOptions()
            &g_settings.fov, 30.0f, 90.0f, "%.0f deg");
     slider("Forward offset", "Moves the camera ahead of the operator (negative: behind), in metres", &g_settings.offsetForward,
            -0.5f, 1.0f, "%.2f m");
+    slider("Height offset", "Raises or lowers the camera from the head height (1.58 m standing, 1.14 m crouched)",
+           &g_settings.offsetUp, -0.5f, 0.5f, "%.2f m");
 
     add({sizeof(DK2ML_Option), DK2ML_OPTION_HEADER, "Picture"});
 
@@ -2039,6 +2045,7 @@ void BuildCamera(void* human, const int* viewport, Vec3& eyeOut, Vec3& fwdOut)
     g_lastBoneEye = boneEye;
     g_lastBoneOk = haveBone;
 
+    eye.y += g_settings.offsetUp;
     eye.x += f.x * g_settings.offsetForward;
     eye.z += f.z * g_settings.offsetForward;
 
