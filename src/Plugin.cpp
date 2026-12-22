@@ -27,7 +27,7 @@
 
 #include "dk2ml.hpp"
 
-DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "Helmet Cam", "0.1.0", "Petellius", "", 112);
+DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "Helmet Cam", "0.1.0", "Petellius", "", 115);
 
 namespace {
 
@@ -139,25 +139,40 @@ dk2ml::Field<uint8_t> GameRenderer_renderOptions{"GameRenderer", "m_renderOption
 dk2ml::Field<bool> RenderOptions_plans{"GameRenderer::sRenderOptions", "plans"};
 // The night-vision look the renderer applies on night maps (sRenderOptions +80, next to colorCorrection).
 dk2ml::Field<bool> RenderOptions_nvg{"GameRenderer::sRenderOptions", "nvg"};
-// The final post-processed colour of the frame (single-sample): RenderGame draws it to the back buffer at its end, before the
-// world-space UI. Reading it is cheaper than resolving the multisampled back buffer.
-dk2ml::Field<uint32_t> GameRenderer_currentScreenColorTexture{"GameRenderer", "m_currentScreenColorTexture"};
-// The vanilla night-time IR laser: every human owns a ray (a RenderObject2D quad) that the game's UpdateLaserLight shows
-// while it is night and the player's night vision is on. That runs in the update, not in RenderGame, so clearing `nvg` for
-// our pass doesn't hide it. The game hides a ray by writing colour 0 into the four vertices of its quad; so does our pass.
+// The world-space UI (paths, markers) RenderGame draws over the finished scene. Skipped in our pass while Hide plans is on.
+dk2ml::Fn<void(void* renderer)> GameRenderer_RenderSceneUI{"GameRenderer::RenderSceneUI"};
+// The vanilla night-time IR laser: every human owns a ray (a RenderObject2D quad) that the game's update shows while it
+// is night and the player's night vision is on. It is not part of RenderGame, so clearing `nvg` for our pass doesn't
+// hide it. The game hides a ray by writing colour 0 into the four vertices of its quad; so does our pass.
 dk2ml::Field<void*> Human_laserRay{"Human_Client", "m_pLaserRay"};
 dk2ml::Field<uint8_t> RenderObject2D_quad{"RenderObject2D", "quad"};
 dk2ml::Field<uint8_t> Quad_vertices{"Render2D::Quad", "v"};
 dk2ml::Field<uint32_t> Vertex3D_color{"Render::Vertex3D", "color"};
 dk2ml::TypeSize Vertex3D_size{"Render::Vertex3D"};
 
-// The red doors: an entity that an order will open, kick or destroy gets the game's "red ghost" look. The game does it in
-// Entity_Client::SetRedGhostEffect(entity, on) by rewriting each of the entity's render objects: alpha blending (blend
-// mode 1) and a diffuse colour of (2, 0, 0, 0.5). The plans flag does not undo that, so the helmet pass undoes it and puts
-// it back afterwards, using the game's own function both ways. It is the state of ANY client entity (doors, walls, ...):
-// SetAsGonnaBeDestroyed is its only caller, and the game's "cinematic mode off" handler clears it by walking every entity
-// in GameClient::m_entities, so the helmet pass walks that list too.
-dk2ml::Fn<void(void* entity, bool on)> Entity_SetRedGhostEffect{"Entity_Client::SetRedGhostEffect"};
+// The red doors: an entity that an order will open, kick or destroy gets a red look. Entity_Client::SetAsGonnaBeDestroyed
+// rewrites each of its render objects: alpha blending (blend mode 1), stencil 0, a flat shader and the colour below. The plans
+// flag does not undo that. That function also changes the entity's collision flags (game state), so it is NOT called: the
+// helmet pass saves the render objects, gives them their normal look the way the function's "off" branch does (from each
+// object's template), and copies the saved bytes back. It is the state of ANY client entity (doors, walls, ...): the game's
+// "cinematic mode off" handler clears it by walking every entity in GameClient::m_entities, so the pass walks that list too.
+constexpr float kRedHighlight[4] = {0.7f, 0.1f, 0.1f, 0.7f};
+dk2ml::Fn<uint64_t(const void* object)> RenderObject_GetDefaultShaderDefines{
+    "?GetDefaultShaderDefines@sRenderObject@@QEBA_KXZ"};
+dk2ml::Fn<void(void* object, uint64_t defines, bool force)> RenderObject_RefreshShader{
+    "?RefreshShader@sRenderObject@@QEAAX_K_N@Z"};
+dk2ml::Fn<void(uint32_t srgb, float* linearRgba)> Utils_Color_SRGBToLinear{
+    "?Color_SRGBToLinear@Utils@@YAXIAEAVVector4@@@Z"};
+// Picks the indoor or outdoor shader variant; it writes only to the entity's render objects.
+dk2ml::Fn<void(void* entity, bool flag)> Entity_UpdatePositionalShaders{"Entity_Client::UpdatePositionalShaders"};
+dk2ml::Field<uint8_t> sRenderObject_stencilRef{"sRenderObject", "stencilRef"};
+dk2ml::Field<void*> sRenderObject_pTemplate{"sRenderObject", "pTemplate"};
+dk2ml::Field<int> RenderTemplate_blendMode{"sRenderObject_Template", "blendMode"};
+dk2ml::Field<bool> RenderTemplate_skipSSAO{"sRenderObject_Template", "skipSSAO"};
+dk2ml::Field<bool> RenderTemplate_overFOVPreview{"sRenderObject_Template", "overFOVPreview"};
+dk2ml::Field<bool> RenderTemplate_disableLighting{"sRenderObject_Template", "disableLighting"};
+dk2ml::Field<bool> RenderTemplate_alphaTest{"sRenderObject_Template", "alphaTest"};
+dk2ml::Field<uint32_t> RenderTemplate_diffuseColor{"sRenderObject_Template", "diffuseColor"};
 dk2ml::Field<uint8_t> GameClient_entities{"GameClient", "m_entities"};
 dk2ml::Field<void*> EntityList_head{"LinkedList<Entity_Client>", "head"};
 dk2ml::Field<void*> EntityList_next{"LinkedList<Entity_Client>", "next"};
@@ -279,7 +294,6 @@ struct Settings {
     bool bodycamOverlay = true;  // a flashing red recording light by the name, and a date, time and camera ID at the top right
     bool fisheye = false;        // bend the helmet picture like a wide-angle lens
     float fisheyeStrength = 0.35f; // config file only: 0 none .. 1 strong
-    int captureSource = 0;       // config file only: 0 automatic, 1 always the back buffer, 2 always the game's own texture
     int refreshRate = 2;         // how often the helmet view is re-rendered: 0 every frame, 1 60, 2 30, 3 15 fps
     bool colorName = true;       // ...on a chip in the colour of the operator's path, while Colored plans is on
     bool fowOff = false;         // fog of war off for the helmet pass (the game's own FPS camera does this too)
@@ -334,7 +348,6 @@ void ReadIni(const std::wstring& file, Settings& s)
     s.sizePercent = std::clamp(ReadInt(file, L"size_percent", s.sizePercent), 10, 60);
     s.hideNightVision = ReadInt(file, L"hide_night_vision", s.hideNightVision) != 0;
     s.refreshRate = std::clamp(ReadInt(file, L"refresh_rate", s.refreshRate), 0, 3);
-    s.captureSource = std::clamp(ReadInt(file, L"capture_source", s.captureSource), 0, 2);
     s.fisheye = ReadInt(file, L"fisheye", s.fisheye) != 0;
     s.bodycamOverlay = ReadInt(file, L"bodycam_overlay", s.bodycamOverlay) != 0;
     ReadFloat(file, L"fisheye_strength", s.fisheyeStrength);
@@ -387,7 +400,6 @@ void SaveSettings(const DK2ML_Option*, void*)
     write(L"size_percent", g_settings.sizePercent);
     write(L"hide_night_vision", g_settings.hideNightVision);
     write(L"refresh_rate", g_settings.refreshRate);
-    write(L"capture_source", g_settings.captureSource);
     write(L"fisheye", g_settings.fisheye);
     write(L"bodycam_overlay", g_settings.bodycamOverlay);
     writeFloat(L"fisheye_strength", g_settings.fisheyeStrength);
@@ -624,7 +636,10 @@ dk2ml::Fn<bool(const char* label, bool* value)> ImGui_Checkbox{"ImGui::Checkbox"
 dk2ml::Fn<bool(const char* label, int dataType, void* data, const void* min, const void* max, const char* format,
                int flags)>
     ImGui_SliderScalar{"ImGui::SliderScalar"};
-dk2ml::Fn<bool(const char* label, const ImVec2* size, int flags)> ImGui_ButtonEx{"ImGui::ButtonEx"};
+// Which of Button / ButtonEx and Separator / SeparatorEx survives inlining changes between game builds (1.12 had the Ex
+// ones, 1.13 the plain ones, 1.14 ButtonEx and both separators), so each pair is bound as optional: see Button() below.
+dk2ml::Fn<bool(const char* label, const ImVec2* size)> ImGui_Button{"ImGui::Button", dk2ml::Optional};
+dk2ml::Fn<bool(const char* label, const ImVec2* size, int flags)> ImGui_ButtonEx{"ImGui::ButtonEx", dk2ml::Optional};
 dk2ml::Fn<void(const char* text, const char* textEnd, int flags)> ImGui_TextEx{"ImGui::TextEx"};
 dk2ml::Fn<void(const char* fmt, ...)> ImGui_TextWrapped{"ImGui::TextWrapped"};
 dk2ml::Fn<void(const ImVec4* color, const char* fmt, ...)> ImGui_TextColored{"ImGui::TextColored"};
@@ -634,7 +649,22 @@ dk2ml::Field<uint8_t> ImGuiStyle_Colors{"ImGuiStyle", "Colors"};
 dk2ml::Enum ImGuiCol_WindowBg{"ImGuiCol_", "ImGuiCol_WindowBg"};
 dk2ml::Fn<void(float offsetFromStartX, float spacing)> ImGui_SameLine{"ImGui::SameLine"};
 dk2ml::Fn<void()> ImGui_Spacing{"ImGui::Spacing"};
-dk2ml::Fn<void(int flags)> ImGui_SeparatorEx{"ImGui::SeparatorEx"};
+dk2ml::Fn<void()> ImGui_Separator{"ImGui::Separator", dk2ml::Optional};
+dk2ml::Fn<void(int flags)> ImGui_SeparatorEx{"ImGui::SeparatorEx", dk2ml::Optional};
+
+bool Button(const char* label, const ImVec2* size)
+{
+    return ImGui_ButtonEx ? ImGui_ButtonEx(label, size, 0) : ImGui_Button(label, size);
+}
+
+void Separator()
+{
+    if (ImGui_Separator) {
+        ImGui_Separator();
+    } else {
+        ImGui_SeparatorEx(1); // ImGuiSeparatorFlags_Horizontal
+    }
+}
 
 dk2ml::Enum ImGuiWindowFlags_AlwaysAutoResize{"ImGuiWindowFlags_", "ImGuiWindowFlags_AlwaysAutoResize"};
 dk2ml::Enum ImGuiWindowFlags_NoCollapse{"ImGuiWindowFlags_", "ImGuiWindowFlags_NoCollapse"};
@@ -646,7 +676,6 @@ dk2ml::Enum ImGuiWindowFlags_NoBackground{"ImGuiWindowFlags_", "ImGuiWindowFlags
 dk2ml::Enum ImGuiWindowFlags_NoMouseInputs{"ImGuiWindowFlags_", "ImGuiWindowFlags_NoMouseInputs"};
 dk2ml::Enum ImGuiWindowFlags_NoFocusOnAppearing{"ImGuiWindowFlags_", "ImGuiWindowFlags_NoFocusOnAppearing"};
 dk2ml::Enum ImGuiWindowFlags_NoNav{"ImGuiWindowFlags_", "ImGuiWindowFlags_NoNav"};
-dk2ml::Enum ImGuiCond_Always{"ImGuiCond_", "ImGuiCond_Always"};
 dk2ml::Field<void*> ImGuiContext_CurrentWindow{"ImGuiContext", "CurrentWindow"};
 // SetWindowFontScale is inlined away: it only stores the window's scale and refreshes the two cached font sizes, so
 // the name label does the same by hand (ImGui::End re-derives them for the window underneath).
@@ -663,8 +692,28 @@ dk2ml::Field<float> ImGuiContext_FontSize{"ImGuiContext", "FontSize"};
 dk2ml::Field<float> ImGuiContext_FontBaseSize{"ImGuiContext", "FontBaseSize"};
 dk2ml::Field<uint8_t> ImGuiContext_DrawListSharedData{"ImGuiContext", "DrawListSharedData"};
 dk2ml::Field<float> ImDrawListSharedData_FontSize{"ImDrawListSharedData", "FontSize"};
-dk2ml::Fn<void(void* window, const ImVec2* pos, int cond)> ImGui_SetWindowPos{
-    "?SetWindowPos@ImGui@@YAXPEAUImGuiWindow@@AEBUImVec2@@H@Z"};
+// ImGui::SetWindowPos(window, pos, cond) is inlined away in 1.15, so SetWindowPosAlways does what it did for
+// ImGuiCond_Always: floor the position, store it, and move the layout cursors by the same step.
+dk2ml::Field<uint8_t> ImGuiWindow_DC{"ImGuiWindow", "DC"};
+dk2ml::Field<uint8_t> ImGuiWindowTempData_CursorPos{"ImGuiWindowTempData", "CursorPos"};
+dk2ml::Field<uint8_t> ImGuiWindowTempData_CursorStartPos{"ImGuiWindowTempData", "CursorStartPos"};
+dk2ml::Field<uint8_t> ImGuiWindowTempData_CursorMaxPos{"ImGuiWindowTempData", "CursorMaxPos"};
+dk2ml::Field<uint8_t> ImGuiWindowTempData_IdealMaxPos{"ImGuiWindowTempData", "IdealMaxPos"};
+
+void SetWindowPosAlways(void* window, const ImVec2* pos)
+{
+    ImVec2& current = dk2ml::At<ImVec2>(window, ImGuiWindow_Pos.Offset());
+    ImVec2 next = {std::floor(pos->x), std::floor(pos->y)};
+    ImVec2 step = {next.x - current.x, next.y - current.y};
+    current = next;
+    size_t dc = ImGuiWindow_DC.Offset();
+    for (size_t field : {ImGuiWindowTempData_CursorPos.Offset(), ImGuiWindowTempData_CursorStartPos.Offset(),
+                         ImGuiWindowTempData_CursorMaxPos.Offset(), ImGuiWindowTempData_IdealMaxPos.Offset()}) {
+        ImVec2& cursor = dk2ml::At<ImVec2>(window, dc + field);
+        cursor.x += step.x;
+        cursor.y += step.y;
+    }
+}
 dk2ml::Enum ImGuiDataType_Float{"ImGuiDataType_", "ImGuiDataType_Float"};
 dk2ml::Enum ImGuiDataType_S32{"ImGuiDataType_", "ImGuiDataType_S32"};
 
@@ -742,7 +791,7 @@ void DrawOption(DK2ML_Option& o, int index)
     switch (o.type) {
     case DK2ML_OPTION_HEADER:
         ImGui_Spacing();
-        ImGui_SeparatorEx(1); // ImGuiSeparatorFlags_Horizontal
+        Separator();
         ImGui_TextEx(o.label, nullptr, 0);
         break;
     case DK2ML_OPTION_BOOL: {
@@ -777,7 +826,7 @@ void DrawOption(DK2ML_Option& o, int index)
             snprintf(id, sizeof(id), "%s%s%s##opt%d_%d", i == value ? "[ " : "", o.choices[i], i == value ? " ]" : "",
                      index, i);
             ImVec2 size = {0.0f, 0.0f};
-            if (ImGui_ButtonEx(id, &size, 0) && i != value) {
+            if (Button(id, &size) && i != value) {
                 value = i;
                 if (o.onChange) {
                     o.onChange(&o, o.user);
@@ -797,7 +846,7 @@ void DrawOption(DK2ML_Option& o, int index)
         ImGui_SameLine(0.0f, -1.0f);
         snprintf(id, sizeof(id), "Rebind##opt%d", index);
         ImVec2 size = {0.0f, 0.0f};
-        if (ImGui_ButtonEx(id, &size, 0) && !g_waitingForKey) {
+        if (Button(id, &size) && !g_waitingForKey) {
             g_waitingForKey = true;
             g_waitingNeedsRelease = true; // the click on this button is still down
         }
@@ -807,7 +856,7 @@ void DrawOption(DK2ML_Option& o, int index)
     case DK2ML_OPTION_BUTTON: {
         snprintf(id, sizeof(id), "%s##opt%d", o.label, index);
         ImVec2 size = {0.0f, 0.0f};
-        if (ImGui_ButtonEx(id, &size, 0) && o.onChange) {
+        if (Button(id, &size) && o.onChange) {
             o.onChange(&o, o.user);
         }
         break;
@@ -1531,209 +1580,6 @@ void CaptureBackBuffer(int viewW, int viewH)
     g_texFill = -1;
 }
 
-// --- capturing from the game's own final colour texture instead of the back buffer ---
-// The game resolves its multisampling itself and ends RenderGame by drawing m_currentScreenColorTexture (final colours, one
-// sample) to the back buffer. Blitting that texture straight into our picture skips the full-size multisample resolve and
-// the full-size copy of the window. It is used only while the picture is not expected to hold the world-space UI the game
-// draws after it (Hide plans on), and only after a calibration proved it matches the back buffer's picture, and in which
-// orientation. Anything unexpected falls back to the back buffer for the rest of the session.
-enum CaptureMode { kCapUndecided, kCapBackBuffer, kCapGame, kCapGameFlipped };
-int g_capMode = kCapUndecided;
-int g_calibrationTries = 0;
-constexpr int kMaxCalibrationTries = 12;
-GLuint g_srcFbo = 0;                                            // a read framebuffer around the game's texture
-std::unordered_map<GLuint, std::pair<int, int>> g_gameTexSizes; // texture id -> its size, read once
-
-bool GameTextureWanted()
-{
-    return g_settings.captureSource != 1 && g_capMode != kCapBackBuffer &&
-           (g_settings.hidePlans || g_settings.captureSource == 2);
-}
-
-void UseBackBufferFromNowOn(const char* why)
-{
-    g_capMode = kCapBackBuffer;
-    g_api->Log("helmet cam: capturing from the back buffer (%s)", why);
-}
-
-bool GameTextureSize(GLuint tex, int& w, int& h)
-{
-    auto known = g_gameTexSizes.find(tex);
-    if (known != g_gameTexSizes.end()) {
-        w = known->second.first;
-        h = known->second.second;
-        return true;
-    }
-    GlSaved saved;
-    SaveGl(saved);
-    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {
-    }
-    glBindTexture(GL_TEXTURE_2D, tex);
-    GLint tw = 0, th = 0;
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
-    bool ok = glGetError() == GL_NO_ERROR && tw > 0 && th > 0 && tw <= 16384 && th <= 16384;
-    RestoreGl(saved);
-    if (ok) {
-        if (g_gameTexSizes.size() > 16) {
-            g_gameTexSizes.clear();
-        }
-        g_gameTexSizes[tex] = {tw, th};
-        w = tw;
-        h = th;
-    }
-    return ok;
-}
-
-// The game's texture, scaled into our picture; flipped upside down when the calibration said so.
-bool BlitGameTexture(GLuint tex, int tw, int th, bool flip, bool checkComplete)
-{
-    GlSaved saved;
-    SaveGl(saved);
-    glDisable(kScissorTest);
-    if (!g_srcFbo) {
-        (*gl_GenFramebuffers)(1, &g_srcFbo);
-    }
-    (*gl_BindFramebuffer)(kReadFramebuffer, g_srcFbo);
-    (*gl_FramebufferTexture2D)(kReadFramebuffer, kColorAttachment0, GL_TEXTURE_2D, tex, 0);
-    bool ok = !checkComplete || (*gl_CheckFramebufferStatus)(kReadFramebuffer) == kFramebufferComplete;
-    if (ok) {
-        (*gl_BindFramebuffer)(kDrawFramebuffer, g_fbo);
-        (*gl_BlitFramebuffer)(0, 0, tw, th, 0, flip ? g_texH : 0, g_texW, flip ? 0 : g_texH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-    }
-    RestoreGl(saved);
-    return ok;
-}
-
-// Our picture as a coarse grid of average colours (kGridW x kGridH cells, rows bottom-first as read back).
-constexpr int kGridW = 24;
-constexpr int kGridH = 15;
-using Grid = std::vector<float>; // kGridW * kGridH * 3
-
-void PictureGrid(Grid& grid)
-{
-    GlSaved saved;
-    SaveGl(saved);
-    (*gl_BindFramebuffer)(kReadFramebuffer, g_fbo);
-    GLint packAlignment = 4;
-    glGetIntegerv(GL_PACK_ALIGNMENT, &packAlignment);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    std::vector<unsigned char> pixels(static_cast<size_t>(g_texW) * g_texH * 4);
-    glReadPixels(0, 0, g_texW, g_texH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-    glPixelStorei(GL_PACK_ALIGNMENT, packAlignment);
-    RestoreGl(saved);
-
-    grid.assign(static_cast<size_t>(kGridW) * kGridH * 3, 0.0f);
-    std::vector<int> counts(static_cast<size_t>(kGridW) * kGridH, 0);
-    for (int y = 0; y < g_texH; y += 4) {
-        for (int x = 0; x < g_texW; x += 4) {
-            size_t cell = static_cast<size_t>(y * kGridH / g_texH) * kGridW + static_cast<size_t>(x * kGridW / g_texW);
-            const unsigned char* px = &pixels[(static_cast<size_t>(y) * g_texW + x) * 4];
-            grid[cell * 3] += px[0];
-            grid[cell * 3 + 1] += px[1];
-            grid[cell * 3 + 2] += px[2];
-            ++counts[cell];
-        }
-    }
-    for (size_t cell = 0; cell < counts.size(); ++cell) {
-        for (int c = 0; c < 3 && counts[cell] > 0; ++c) {
-            grid[cell * 3 + c] /= static_cast<float>(counts[cell]);
-        }
-    }
-}
-
-// Mean absolute colour difference (0-255) between two grids; b may be read upside down.
-float GridDifference(const Grid& a, const Grid& b, bool flipB)
-{
-    float sum = 0.0f;
-    for (int y = 0; y < kGridH; ++y) {
-        for (int x = 0; x < kGridW; ++x) {
-            int by = flipB ? kGridH - 1 - y : y;
-            for (int c = 0; c < 3; ++c) {
-                sum += std::fabs(a[(static_cast<size_t>(y) * kGridW + x) * 3 + c] -
-                                 b[(static_cast<size_t>(by) * kGridW + x) * 3 + c]);
-            }
-        }
-    }
-    return sum / (kGridW * kGridH * 3);
-}
-
-// One calibration try, on a frame whose picture was just captured from the back buffer: capture the same frame from the
-// game's texture too and compare. Decisive and close -> use the texture (flipped or not). Not decisive (a very dark or
-// uniform scene) -> try again on a later view. Never decisive -> the back buffer for good.
-void CalibrateGameTexture(GLuint tex, int viewW, int viewH)
-{
-    int tw = 0, th = 0;
-    if (!GameTextureSize(tex, tw, th)) {
-        UseBackBufferFromNowOn("the game's colour texture could not be inspected");
-        return;
-    }
-    // It has to be the window-sized final image (a scaled or supersampled buffer is fine if the aspect ratio matches).
-    if (std::fabs(static_cast<float>(tw) * viewH - static_cast<float>(th) * viewW) > 0.02f * static_cast<float>(th) * viewW) {
-        char why[128];
-        snprintf(why, sizeof(why), "the game's colour texture is %dx%d for a %dx%d window", tw, th, viewW, viewH);
-        UseBackBufferFromNowOn(why);
-        return;
-    }
-
-    Grid fromBackBuffer, fromGame;
-    PictureGrid(fromBackBuffer);
-    if (!BlitGameTexture(tex, tw, th, false, true)) {
-        UseBackBufferFromNowOn("the game's colour texture is not usable as a read framebuffer");
-        return;
-    }
-    PictureGrid(fromGame);
-    float same = GridDifference(fromBackBuffer, fromGame, false);
-    float flipped = GridDifference(fromBackBuffer, fromGame, true);
-    float best = std::min(same, flipped);
-    float other = std::max(same, flipped);
-    bool decisive = best < 14.0f && other - best > 5.0f;
-    ++g_calibrationTries;
-    if (decisive) {
-        g_capMode = same <= flipped ? kCapGame : kCapGameFlipped;
-        g_api->Log("helmet cam: capturing from the game's final colour texture %dx%d (%s), calibration difference %.1f against "
-                   "%.1f the other way; the full-size copy is freed",
-                   tw, th, g_capMode == kCapGameFlipped ? "flipped" : "as is", best, other);
-        BlitGameTexture(tex, tw, th, g_capMode == kCapGameFlipped, false);
-        DestroyFullCopy(); // the 37 MB copy the back buffer path needed is not needed any more
-        return;
-    }
-    if (g_calibrationTries >= kMaxCalibrationTries) {
-        char why[160];
-        snprintf(why, sizeof(why), "calibration never became decisive (last differences %.1f and %.1f)", same, flipped);
-        UseBackBufferFromNowOn(why);
-    }
-    // Not decided yet: put the back buffer's picture back (our blit overwrote it).
-    CaptureBackBuffer(viewW, viewH);
-}
-
-// Capture the helmet picture right after the nested RenderGame: from the game's texture when proven good, else the back buffer.
-void CaptureHelmetPicture(void* renderer, int viewW, int viewH)
-{
-    if (!GameTextureWanted()) {
-        CaptureBackBuffer(viewW, viewH);
-        return;
-    }
-    GLuint tex = GameRenderer_currentScreenColorTexture(renderer);
-    if (tex == 0) {
-        CaptureBackBuffer(viewW, viewH);
-        return;
-    }
-    if (g_capMode == kCapGame || g_capMode == kCapGameFlipped) {
-        int tw = 0, th = 0;
-        if (GameTextureSize(tex, tw, th) && BlitGameTexture(tex, tw, th, g_capMode == kCapGameFlipped, false)) {
-            g_texFill = -1;
-            return;
-        }
-        UseBackBufferFromNowOn("the game's colour texture stopped being usable");
-        CaptureBackBuffer(viewW, viewH);
-        return;
-    }
-    CaptureBackBuffer(viewW, viewH); // undecided: the back buffer's picture, plus one calibration try
-    CalibrateGameTexture(tex, viewW, viewH);
-    g_texFill = -1;
-}
-
 // 0: opaque black (a dead operator, or nobody left), 1: opaque magenta (the solid-color test).
 void FillSolid(int code)
 {
@@ -2074,31 +1920,84 @@ const void* g_mainCamera = nullptr; // the camera the game passed to the current
 
 // What the helmet pass changes about the game's state, only for the nested pass: it is put back right after it, so the
 // game's own frame, which runs next, is untouched.
-// True when one of the entity's render objects is in the game's red ghost state (see Entity_SetRedGhostEffect above).
-bool HasRedGhost(void* renderer, void* entity)
+// A render object by id, or null. Always looked up again: the pool can move when the game adds objects.
+char* RenderObjectAt(void* renderer, uint32_t id)
 {
-    void* ids = static_cast<char*>(entity) + Entity_renderObjects.Offset();
-    int idCount = dk2ml::At<int>(ids, ListId_count.Offset());
-    const uint32_t* idList = dk2ml::At<const uint32_t*>(ids, ListId_data.Offset());
     void* pool = static_cast<char*>(renderer) + GameRenderer_renderObjectsPool.Offset();
-    int poolCount = dk2ml::At<int>(pool, ListObject_count.Offset());
+    int count = dk2ml::At<int>(pool, ListObject_count.Offset());
     char* objects = dk2ml::At<char*>(pool, ListObject_data.Offset());
-    if (!idList || !objects || idCount <= 0 || idCount > 64) {
+    if (!objects || count <= 0 || id >= static_cast<uint32_t>(count)) {
+        return nullptr;
+    }
+    return objects + static_cast<size_t>(id) * sRenderObject_size.Get();
+}
+
+float* DiffuseColor(char* object)
+{
+    return reinterpret_cast<float*>(object + sRenderObject_data.Offset() + sRenderObjectData_diffuseColor.Offset());
+}
+
+// True for a render object in the game's red highlight state (see SetAsGonnaBeDestroyed above).
+bool IsRedHighlight(char* object)
+{
+    return sRenderObject_pTemplate(object) && dk2ml::At<int>(object, sRenderObject_blendMode.Offset()) == 1 &&
+           sRenderObject_stencilRef(object) == 0 &&
+           std::memcmp(DiffuseColor(object), kRedHighlight, sizeof(kRedHighlight)) == 0;
+}
+
+// The normal look, from the object's template: what SetAsGonnaBeDestroyed's "off" branch writes.
+void GivePlainLook(char* object)
+{
+    void* tpl = sRenderObject_pTemplate(object);
+    int blend = RenderTemplate_blendMode(tpl);
+    bool skipSsao = RenderTemplate_skipSSAO(tpl);
+    uint8_t stencil = skipSsao ? 0x80 : 0;
+    if (RenderTemplate_disableLighting(tpl)) {
+        stencil = skipSsao ? 0xC1 : 0x41;
+    }
+    if (RenderTemplate_overFOVPreview(tpl)) {
+        stencil |= 0x20;
+    }
+    if (blend != 0 || RenderTemplate_alphaTest(tpl)) {
+        stencil = 0;
+    }
+    dk2ml::At<int>(object, sRenderObject_blendMode.Offset()) = blend;
+    sRenderObject_stencilRef(object) = stencil;
+    Utils_Color_SRGBToLinear(RenderTemplate_diffuseColor(tpl), DiffuseColor(object));
+    RenderObject_RefreshShader(object, RenderObject_GetDefaultShaderDefines(object), false);
+}
+
+// If the entity is highlighted red, makes it plain and records the exact bytes of its render objects in `saved`.
+bool MakePlain(void* renderer, void* entity, std::vector<std::pair<uint32_t, std::vector<char>>>& saved)
+{
+    if (Entity_animManager(entity)) {
+        return false; // the game never highlights animated entities
+    }
+    void* list = static_cast<char*>(entity) + Entity_renderObjects.Offset();
+    int idCount = dk2ml::At<int>(list, ListId_count.Offset());
+    const uint32_t* ids = dk2ml::At<const uint32_t*>(list, ListId_data.Offset());
+    if (!ids || idCount <= 0 || idCount > 64) {
         return false;
     }
+    bool red = false;
+    for (int i = 0; i < idCount && !red; ++i) {
+        char* object = RenderObjectAt(renderer, ids[i]);
+        red = object && IsRedHighlight(object);
+    }
+    if (!red) {
+        return false;
+    }
+    uint32_t size = sRenderObject_size.Get();
     for (int i = 0; i < idCount; ++i) {
-        if (idList[i] >= static_cast<uint32_t>(poolCount)) {
-            continue;
-        }
-        char* object = objects + static_cast<size_t>(idList[i]) * sRenderObject_size.Get();
-        const float* c = reinterpret_cast<const float*>(object + sRenderObject_data.Offset() +
-                                                         sRenderObjectData_diffuseColor.Offset());
-        if (dk2ml::At<int>(object, sRenderObject_blendMode.Offset()) == 1 && c[0] == 2.0f && c[1] == 0.0f &&
-            c[2] == 0.0f && c[3] == 0.5f) {
-            return true;
+        if (char* object = RenderObjectAt(renderer, ids[i])) {
+            saved.emplace_back(ids[i], std::vector<char>(object, object + size));
+            if (IsRedHighlight(object)) {
+                GivePlainLook(object);
+            }
         }
     }
-    return false;
+    Entity_UpdatePositionalShaders(entity, false); // as the game does after changing the look
+    return true;
 }
 
 struct PassOverrides {
@@ -2108,7 +2007,8 @@ struct PassOverrides {
     bool plansBefore = false;
     bool changedNvg = false;
     bool nvgBefore = false;
-    std::vector<void*> redEntities; // entities (doors, walls...) that were red and are plain for the helmet pass
+    int redEntities = 0; // entities (doors, walls...) that were red and are plain for the helmet pass
+    std::vector<std::pair<uint32_t, std::vector<char>>> savedObjects; // their render objects: id and original bytes
     std::vector<std::pair<uint32_t*, uint32_t>> rayColors; // IR laser vertex colours set to 0 for the pass, and their values
     int raysHidden = 0;
 
@@ -2157,9 +2057,8 @@ struct PassOverrides {
                 void* node = dk2ml::At<void*>(list, EntityList_next.Offset());
                 for (int guard = 0; node && node != end && node != list && guard < 50000; ++guard) {
                     void* entity = dk2ml::At<void*>(node, EntityList_owner.Offset());
-                    if (entity && HasRedGhost(r, entity)) {
-                        Entity_SetRedGhostEffect(entity, false);
-                        redEntities.push_back(entity);
+                    if (entity && MakePlain(r, entity, savedObjects)) {
+                        ++redEntities;
                     }
                     node = dk2ml::At<void*>(node, EntityList_next.Offset());
                 }
@@ -2189,8 +2088,10 @@ struct PassOverrides {
         for (auto& saved : rayColors) {
             *saved.first = saved.second; // the rays are back for the game's own frame
         }
-        for (void* entity : redEntities) {
-            Entity_SetRedGhostEffect(entity, true); // red again for the game's own frame
+        for (auto& saved : savedObjects) {
+            if (char* object = RenderObjectAt(renderer, saved.first)) {
+                std::memcpy(object, saved.second.data(), saved.second.size()); // red again for the game's own frame
+            }
         }
         if (toggledFow) {
             GameRenderer_ToggleFOW(renderer); // and back on
@@ -2209,6 +2110,13 @@ int ShadowParamsPre(DK2ML_Regs* regs, void*)
     return DK2ML_CALL_ORIGINAL;
 }
 
+// The picture is taken from the back buffer, so with Hide plans on the world-space UI must not be drawn in our pass at all
+// (R10: skipping is what the task needs, and only inside our own nested call).
+int SceneUiPre(DK2ML_Regs*, void*)
+{
+    return t_inHelmetPass && g_settings.hidePlans ? DK2ML_SKIP_ORIGINAL : DK2ML_CALL_ORIGINAL;
+}
+
 struct FrameInfo {
     bool active = false; // a corner picture is due after this RenderGame
     int viewW = 0, viewH = 0;
@@ -2222,7 +2130,7 @@ ULONGLONG g_closedSince = 0;
 
 void FreeBuffersWhenIdle()
 {
-    if (!g_fbo && !g_tex && !g_fullFbo && !g_fullTex && !g_srcFbo && !g_fishProgram) {
+    if (!g_fbo && !g_tex && !g_fullFbo && !g_fullTex && !g_fishProgram) {
         g_closedSince = 0;
         return;
     }
@@ -2236,11 +2144,6 @@ void FreeBuffersWhenIdle()
     }
     DestroyResources();
     DestroyFullCopy();
-    if (g_srcFbo) {
-        (*gl_DeleteFramebuffers)(1, &g_srcFbo);
-        g_srcFbo = 0;
-    }
-    g_gameTexSizes.clear();
     FreeFisheye();
     std::vector<unsigned char>().swap(g_fillPixels); // gives the memory back, clear() would not
     g_texFill = -1;
@@ -2322,7 +2225,7 @@ int RenderGamePre(DK2ML_Regs* regs, void*)
         overrides.Restore();
         GlStage("in the nested RenderGame");
 
-        CaptureHelmetPicture(renderer, viewport[2], viewport[3]);
+        CaptureBackBuffer(viewport[2], viewport[3]); // the nested pass left its finished picture there
         GlStage("in the picture capture");
 
         if (g_helmetFrames < 3) {
@@ -2338,7 +2241,7 @@ int RenderGamePre(DK2ML_Regs* regs, void*)
                        "red entities (doors, walls) made plain for this pass: %d, night vision removed: %d (game's flag was %d, now restored), "
                        "IR laser rays hidden: %d",
                        g_settings.fowOff, g_settings.hidePlans, overrides.plansBefore,
-                       static_cast<int>(overrides.redEntities.size()), g_settings.hideNightVision, overrides.nvgBefore,
+                       overrides.redEntities, g_settings.hideNightVision, overrides.nvgBefore,
                        overrides.raysHidden);
             g_api->Log("  our view: %.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f", mv[0], mv[1],
                        mv[2], mv[3], mv[4], mv[5], mv[6], mv[7], mv[8], mv[9], mv[10], mv[11]);
@@ -2533,7 +2436,7 @@ void DrawRecordLight()
         if (window) {
             PipRect rect = ComputePipRect(g_frame.viewW, g_frame.viewH);
             ImVec2 pos = {static_cast<float>(rect.x + 8), static_cast<float>(rect.yTop + 8)};
-            ImGui_SetWindowPos(window, &pos, static_cast<int>(ImGuiCond_Always.Get()));
+            SetWindowPosAlways(window, &pos);
 
             RecLight m = RecLightMetrics(context);
             ImVec2 space = {m.diameter, m.height}; // gives the window its size, so the dot has room
@@ -2613,7 +2516,7 @@ void DrawNameLabel()
             // With the bodycam overlay the recording light sits in the corner and the chip starts after it.
             float shift = g_settings.bodycamOverlay ? RecLightMetrics(context).width + 4.0f : 0.0f;
             ImVec2 pos = {static_cast<float>(rect.x + 8) + shift, static_cast<float>(rect.yTop + 8)};
-            ImGui_SetWindowPos(window, &pos, static_cast<int>(ImGuiCond_Always.Get()));
+            SetWindowPosAlways(window, &pos);
 
             // Twice the default text size for this window only.
             const float kNameScale = kNameFontScale;
@@ -2677,7 +2580,7 @@ void DrawTimestamp()
             // Right-aligned by the window's size from the previous frame (there is no pivot call to use).
             float width = dk2ml::At<float>(window, ImGuiWindow_Size.Offset());
             ImVec2 pos = {static_cast<float>(rect.x + rect.w - 8) - width, static_cast<float>(rect.yTop + 8)};
-            ImGui_SetWindowPos(window, &pos, static_cast<int>(ImGuiCond_Always.Get()));
+            SetWindowPosAlways(window, &pos);
 
             // The text grows with the picture: about 1.4x at the default size.
             float scale = std::clamp(static_cast<float>(rect.w) * 1.4f / 960.0f, 0.9f, 1.6f);
@@ -2925,6 +2828,10 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     if (!dk2ml::ResolveAll(api)) { // logs every name this game build doesn't have
         return 1;
     }
+    if ((!ImGui_Button && !ImGui_ButtonEx) || (!ImGui_Separator && !ImGui_SeparatorEx)) {
+        api->Log("the game has neither form of ImGui's button or separator");
+        return 10;
+    }
     if (Camera_size.Get() > sizeof(g_camera)) {
         api->Log("Camera is %u bytes, more than the %zu reserved", Camera_size.Get(), sizeof(g_camera));
         return 2;
@@ -2955,6 +2862,9 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     }
     if (!dk2ml::Hook(api, GetShadowMapCameraParams, ShadowParamsPre)) {
         return 6;
+    }
+    if (!dk2ml::Hook(api, GameRenderer_RenderSceneUI, SceneUiPre)) {
+        return 9;
     }
     if (!dk2ml::Hook(api, GameGUI_Profiles_Clicked, ProfilesClickedPre)) { // only watches, and only during replays
         return 8;

@@ -53,8 +53,9 @@ Modloader by era.
 
 Images include: era&apos;s lasers and lights, era&apos;s free cam, ARES unit mod."
 	author="Petellius"
-	tags="Other"
-	changeNotes=""
+	tags="UI,Other"
+	ugcId="3827977304"
+	changeNotes="Updated for Door Kickers 2 1.15. Needs Modloader 2.0.2 or newer."
 	languageMod=""
-	gameVersion="112"
+	gameVersion="115"
 />
