@@ -27,7 +27,7 @@
 
 #include "dk2ml.hpp"
 
-DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "Helmet Cam", "0.1.0", "Petellius", "", 115);
+DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "Helmet Cam", "0.1.0", "Petellius", "", 116);
 
 namespace {
 
@@ -41,6 +41,7 @@ struct Vec3 {
 dk2ml::Global<void*> g_pGameClient{"g_pGameClient"};
 dk2ml::Global<void*> g_pRenderer{"g_pRenderer"};
 dk2ml::Field<int> GameClient_m_state{"GameClient", "m_state"};
+dk2ml::Field<uint8_t> GameClient_m_camera{"GameClient", "m_camera"}; // lent the helmet camera during our pass
 dk2ml::Enum StateRunning{"GameClient::eCGameState", "CGAMESTATE_RUNNING"};
 
 // void GameRenderer::RenderGame(const int viewport[4], const Camera& camera)
@@ -1916,7 +1917,33 @@ void BuildCamera(void* human, const int* viewport, Vec3& eyeOut, Vec3& fwdOut)
 
 // --- the hook ---
 thread_local bool t_inHelmetPass = false;
-const void* g_mainCamera = nullptr; // the camera the game passed to the current RenderGame (GameClient::m_camera)
+const void* g_mainCamera = nullptr; // during our pass: a copy of the game's own camera, taken before lending it ours
+
+// Plugins that draw inside RenderGame may read GameClient::m_camera rather than the camera passed in (OVERPRESSURE's smoke
+// appears to), and would draw the top-down view into our picture. So the game's camera holds ours for the length of the
+// nested pass. Camera holds no pointers, so a byte copy there and back is enough.
+struct LentCamera {
+    alignas(16) unsigned char saved[sizeof(g_camera)];
+    void* game = nullptr;
+
+    void Lend()
+    {
+        void* client = g_pGameClient ? *g_pGameClient : nullptr;
+        game = client ? &dk2ml::At<uint8_t>(client, GameClient_m_camera.Offset()) : nullptr;
+        if (game) {
+            std::memcpy(saved, game, Camera_size.Get());
+            std::memcpy(game, g_camera, Camera_size.Get());
+        }
+    }
+
+    void Return()
+    {
+        if (game) {
+            std::memcpy(game, saved, Camera_size.Get());
+            game = nullptr;
+        }
+    }
+} g_lentCamera;
 
 // What the helmet pass changes about the game's state, only for the nested pass: it is put back right after it, so the
 // game's own frame, which runs next, is untouched.
@@ -2216,12 +2243,14 @@ int RenderGamePre(DK2ML_Regs* regs, void*)
         Vec3 eye, fwd;
         BuildCamera(target, viewport, eye, fwd);
 
-        g_mainCamera = mainCamera;
         PassOverrides overrides;
         overrides.Apply(renderer);
+        g_lentCamera.Lend();
+        g_mainCamera = g_lentCamera.game ? g_lentCamera.saved : mainCamera;
         t_inHelmetPass = true;
         RenderGame(renderer, viewport, g_camera);
         t_inHelmetPass = false;
+        g_lentCamera.Return();
         overrides.Restore();
         GlStage("in the nested RenderGame");
 
